@@ -54,8 +54,13 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map.Entry;
 import java.util.Set;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 
 import mpicbg.ij.util.Util;
 
@@ -704,8 +709,51 @@ public class SpringMesh extends TransformMesh
 			final double maxStepSize,
 			final boolean visualize ) throws NotEnoughDataPointsException
 	{
+		try
+		{
+			optimizeMeshes( meshes, maxError, maxIterations, maxPlateauwidth, maxStepSize, visualize, null );
+		}
+		catch ( final InterruptedException e )
+		{
+			/* cannot happen without an ExecutorService */
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	/**
+	 * Optimize a {@link Collection} of connected {@link SpringMesh SpringMeshes},
+	 * processing the meshes in parallel on {@code exec}.
+	 *
+	 * <p>Each iteration has three phases (forces, motion vectors, moving the
+	 * vertices) and every mesh only writes its own vertices in a phase while
+	 * only reading positions written in an earlier phase.  The meshes of one
+	 * phase therefore run in parallel, with a barrier between phases, and the
+	 * per-mesh results are combined in the order of {@code meshes}.  The
+	 * result is identical to the serial optimizer, except in the degenerate
+	 * case of a spring whose two ends coincide exactly, where
+	 * {@link Spring} draws from a shared random generator.</p>
+	 *
+	 * @param exec runs the per-mesh work; null optimizes serially in the
+	 *   calling thread
+	 * @param maxError do not accept convergence if error is &gt; max_error
+	 * @param maxIterations stop after that many iterations even if there was
+	 *   no minimum found
+	 * @param maxPlateauwidth convergence is reached if the average slope in
+	 *   an interval of this size is 0.0 (in double accuracy).  This prevents
+	 *   the algorithm from stopping at plateaus smaller than this value.
+	 */
+	public static void optimizeMeshes(
+			final Collection< SpringMesh > meshCollection,
+			final double maxError,
+			final int maxIterations,
+			final int maxPlateauwidth,
+			final double maxStepSize,
+			final boolean visualize,
+			final ExecutorService exec ) throws NotEnoughDataPointsException, InterruptedException
+	{
+		final List< SpringMesh > meshes = new ArrayList< SpringMesh >( meshCollection );
 		final ErrorStatistic observer = new ErrorStatistic( maxPlateauwidth + 1 );
-		final ErrorStatistic singleMeshObserver = new ErrorStatistic( maxPlateauwidth + 1 );
+		final ErrorStatistic[] meshObservers = meshObservers( meshes.size() );
 
 		int i = 0;
 
@@ -734,9 +782,13 @@ public class SpringMesh extends TransformMesh
 
 		/* initialize dt */
 		maxForce = 0;
+		forEachMesh( meshes, exec, new MeshTask()
+		{
+			@Override
+			public void run( final int m, final SpringMesh mesh ) { mesh.updateForce( meshObservers[ m ] ); }
+		} );
 		for ( final SpringMesh mesh : meshes )
 		{
-			mesh.updateForce( singleMeshObserver );
 			force += mesh.getForce();
 
 			final double meshMaxForce = mesh.maxForce;
@@ -756,7 +808,6 @@ public class SpringMesh extends TransformMesh
 			double maxSpeed = 0;
 
 			/* <visualization> */
-//			stackAnimation.addSlice( "" + i, paintMeshes( meshes, scale ) );
 			if ( visualize )
 			{
 				stackAnimation.addSlice( "" + i, paintSprings( meshes, VIS_SIZE, VIS_SIZE, maxError ) );
@@ -770,9 +821,13 @@ public class SpringMesh extends TransformMesh
 			/* </visualization> */
 
 			/* update force vectors */
+			forEachMesh( meshes, exec, new MeshTask()
+			{
+				@Override
+				public void run( final int m, final SpringMesh mesh ) { mesh.updateForce( meshObservers[ m ] ); }
+			} );
 			for ( final SpringMesh mesh : meshes )
 			{
-				mesh.updateForce( singleMeshObserver );
 				force += mesh.getForce();
 
 				final double meshMaxForce = mesh.maxForce;
@@ -787,9 +842,14 @@ public class SpringMesh extends TransformMesh
 			dt = Math.min( dt0, ( dt1 + dt0 ) / 2.0 );
 
 			/* update motion vectors */
+			final double dtDirection = dt;
+			forEachMesh( meshes, exec, new MeshTask()
+			{
+				@Override
+				public void run( final int m, final SpringMesh mesh ) { mesh.updateDirection( dtDirection ); }
+			} );
 			for ( final SpringMesh mesh : meshes )
 			{
-				mesh.updateDirection( dt );
 				if ( mesh.maxSpeed > maxSpeed )
 					maxSpeed = mesh.maxSpeed;
 			}
@@ -800,11 +860,12 @@ public class SpringMesh extends TransformMesh
 
 			dt1 = dt;
 
-
-			for ( final SpringMesh mesh : meshes )
+			final double dtMove = dt;
+			forEachMesh( meshes, exec, new MeshTask()
 			{
-				mesh.update( dt );
-			}
+				@Override
+				public void run( final int m, final SpringMesh mesh ) { mesh.update( dtMove ); }
+			} );
 
 			println( new StringBuffer( i + " " ).append( force / meshes.size() ).append( " " ).append( minForce ).append( " " ).append( maxForce ).append( " " ).append( dt ).toString() );
 
@@ -827,17 +888,100 @@ public class SpringMesh extends TransformMesh
 			proceed &= ++i < maxIterations;
 		}
 
-		for ( final SpringMesh mesh : meshes )
+		forEachMesh( meshes, exec, new MeshTask()
 		{
-			mesh.updateAffines();
-			mesh.updatePassiveVertices();
-		}
+			@Override
+			public void run( final int m, final SpringMesh mesh )
+			{
+				mesh.updateAffines();
+				mesh.updatePassiveVertices();
+			}
+		} );
 
 		System.out.println( "Successfully optimized " + meshes.size() + " meshes after " + i + " iterations:" );
 		System.out.println( "  average force: " + decimalFormat.format( force / meshes.size() ) + "N" );
 		System.out.println( "  minimal force: " + decimalFormat.format( minForce ) + "N" );
 		System.out.println( "  maximal force: " + decimalFormat.format( maxForce ) + "N" );
 	}
+
+
+	/* <parallel helpers> */
+
+	/** Work on one mesh of a phase; {@code m} is its index in the mesh list. */
+	private interface MeshTask
+	{
+		void run( int m, SpringMesh mesh );
+	}
+
+	private static ErrorStatistic[] meshObservers( final int n )
+	{
+		/*
+		 * Per-mesh error statistics.  Their values are never read by the
+		 * optimizers, but ErrorStatistic is not thread-safe, so meshes
+		 * processed in parallel must not share one.
+		 */
+		final ErrorStatistic[] observers = new ErrorStatistic[ n ];
+		for ( int m = 0; m < n; ++m )
+			observers[ m ] = new ErrorStatistic( 1 );
+		return observers;
+	}
+
+	/**
+	 * Run {@code task} for every mesh and return when all are done (the
+	 * barrier between phases).  Serial in the calling thread if
+	 * {@code exec} is null; otherwise the meshes are split into contiguous
+	 * chunks, a few per core, to keep the per-task overhead small.
+	 */
+	private static void forEachMesh(
+			final List< SpringMesh > meshes,
+			final ExecutorService exec,
+			final MeshTask task ) throws InterruptedException
+	{
+		final int n = meshes.size();
+		if ( exec == null || n < 2 )
+		{
+			for ( int m = 0; m < n; ++m )
+				task.run( m, meshes.get( m ) );
+			return;
+		}
+
+		final int numChunks = Math.min( n, 4 * Runtime.getRuntime().availableProcessors() );
+		final ArrayList< Callable< Void > > chunks = new ArrayList< Callable< Void > >( numChunks );
+		for ( int c = 0; c < numChunks; ++c )
+		{
+			final int from = ( int )( ( long )n * c / numChunks );
+			final int to = ( int )( ( long )n * ( c + 1 ) / numChunks );
+			chunks.add( new Callable< Void >()
+			{
+				@Override
+				public Void call()
+				{
+					for ( int m = from; m < to; ++m )
+						task.run( m, meshes.get( m ) );
+					return null;
+				}
+			} );
+		}
+
+		for ( final Future< Void > f : exec.invokeAll( chunks ) )
+		{
+			try
+			{
+				f.get();
+			}
+			catch ( final ExecutionException e )
+			{
+				final Throwable cause = e.getCause();
+				if ( cause instanceof RuntimeException )
+					throw ( RuntimeException )cause;
+				if ( cause instanceof Error )
+					throw ( Error )cause;
+				throw new RuntimeException( cause );
+			}
+		}
+	}
+
+	/* </parallel helpers> */
 
 
 	/* LEGACY OPTIMIZER */
@@ -919,8 +1063,43 @@ public class SpringMesh extends TransformMesh
 			final int maxPlateauwidth,
 			final boolean visualize ) throws NotEnoughDataPointsException
 	{
+		try
+		{
+			optimizeMeshes2( meshes, maxError, maxIterations, maxPlateauwidth, visualize, null );
+		}
+		catch ( final InterruptedException e )
+		{
+			/* cannot happen without an ExecutorService */
+			Thread.currentThread().interrupt();
+		}
+	}
+
+	/**
+	 * Legacy optimizer, processing the meshes in parallel on {@code exec}.
+	 * Gives the same result as the serial legacy optimizer (with the
+	 * exception noted at
+	 * {@link #optimizeMeshes(Collection, double, int, int, double, boolean, ExecutorService)}):
+	 * each iteration has two phases (forces and speeds, then moving the
+	 * vertices) with a barrier between them, and per-mesh results are
+	 * combined in the order of {@code meshes}.
+	 *
+	 * @deprecated Remains for reproducing legacy results
+	 *
+	 * @param exec runs the per-mesh work; null optimizes serially in the
+	 *   calling thread
+	 */
+	@Deprecated
+	public static void optimizeMeshes2(
+			final Collection< SpringMesh > meshCollection,
+			final double maxError,
+			final int maxIterations,
+			final int maxPlateauwidth,
+			final boolean visualize,
+			final ExecutorService exec ) throws NotEnoughDataPointsException, InterruptedException
+	{
+		final List< SpringMesh > meshes = new ArrayList< SpringMesh >( meshCollection );
 		final ErrorStatistic observer = new ErrorStatistic( maxPlateauwidth + 1 );
-		final ErrorStatistic singleMeshObserver = new ErrorStatistic( maxPlateauwidth + 1 );
+		final ErrorStatistic[] meshObservers = meshObservers( meshes.size() );
 
 		int i = 0;
 
@@ -946,7 +1125,6 @@ public class SpringMesh extends TransformMesh
 			double maxSpeed = 0;
 
 			/* <visualization> */
-//			stackAnimation.addSlice( "" + i, paintMeshes( meshes, scale ) );
 			if ( visualize )
 			{
 				stackAnimation.addSlice( "" + i, paintSprings( meshes, VIS_SIZE, VIS_SIZE, maxError ) );
@@ -959,9 +1137,13 @@ public class SpringMesh extends TransformMesh
 			}
 			/* </visualization> */
 
+			forEachMesh( meshes, exec, new MeshTask()
+			{
+				@Override
+				public void run( final int m, final SpringMesh mesh ) { mesh.calculateForceAndSpeed( meshObservers[ m ] ); }
+			} );
 			for ( final SpringMesh mesh : meshes )
 			{
-				mesh.calculateForceAndSpeed( singleMeshObserver );
 				force += mesh.getForce();
 				if ( mesh.maxSpeed > maxSpeed )
 					maxSpeed = mesh.maxSpeed;
@@ -975,10 +1157,11 @@ public class SpringMesh extends TransformMesh
 
 			final double dt = Math.min( 1000, 1.0 / maxSpeed );
 
-			for ( final SpringMesh mesh : meshes )
+			forEachMesh( meshes, exec, new MeshTask()
 			{
-				mesh.update( dt );
-			}
+				@Override
+				public void run( final int m, final SpringMesh mesh ) { mesh.update( dt ); }
+			} );
 
 			println( new StringBuffer( i + " " ).append( force / meshes.size() ).append( " " ).append( minForce ).append( " " ).append( maxForce ).toString() );
 
@@ -1001,11 +1184,15 @@ public class SpringMesh extends TransformMesh
 			proceed &= ++i < maxIterations;
 		}
 
-		for ( final SpringMesh mesh : meshes )
+		forEachMesh( meshes, exec, new MeshTask()
 		{
-			mesh.updateAffines();
-			mesh.updatePassiveVertices();
-		}
+			@Override
+			public void run( final int m, final SpringMesh mesh )
+			{
+				mesh.updateAffines();
+				mesh.updatePassiveVertices();
+			}
+		} );
 
 		System.out.println( "Successfully optimized " + meshes.size() + " meshes after " + i + " iterations:" );
 		System.out.println( "  average force: " + decimalFormat.format( force / meshes.size() ) + "N" );
